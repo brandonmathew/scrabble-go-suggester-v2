@@ -13,6 +13,6 @@ cmake -S . -B build -G Ninja \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-24 \
     -DCMAKE_BUILD_TYPE=Release \
-    -DSG_LAB_VERSION_STR="${SG_VERSION:-5.0.0-lab.1}"
+    -DSG_LAB_VERSION_STR="${SG_VERSION:-5.0.0-lab.2}"
 cmake --build build -j 4
 ls -la build/libsgsuggest_payload.so

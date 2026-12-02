@@ -28,6 +28,7 @@ add_library(sgsuggest_payload SHARED
     solvers/dawg_gb.cpp
     solvers/dawg_naspa.cpp
     solvers/dawg_us.cpp
+    third_party/And64InlineHook/And64InlineHook.cpp
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_widgets.cpp
@@ -79,6 +80,7 @@ target_include_directories(sgsuggest_payload PRIVATE
     ${CMAKE_SOURCE_DIR}/shell
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/third_party
+    ${CMAKE_SOURCE_DIR}/third_party/And64InlineHook
     ${CMAKE_SOURCE_DIR}/third_party/imgui
     ${CMAKE_BINARY_DIR}
     ${SG_TP_DIR}/curl-android/include
@@ -99,6 +101,6 @@ target_link_libraries(sgsuggest_payload PRIVATE
 target_compile_options(sgsuggest_payload PRIVATE
     -Wall -Wno-unused-parameter -fvisibility=hidden)
 
-set(SG_LAB_VERSION_STR "5.0.0-lab.1" CACHE STRING "payload version string")
+set(SG_LAB_VERSION_STR "5.0.0-lab.2" CACHE STRING "payload version string")
 target_compile_definitions(sgsuggest_payload PRIVATE
     SG_LAB_VERSION_STR="${SG_LAB_VERSION_STR}")

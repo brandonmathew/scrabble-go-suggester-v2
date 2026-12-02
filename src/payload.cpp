@@ -13,8 +13,11 @@
 //     worddrop / placement / dailypuzzle are read-only; the two
 //     batch-2 GATE experiments (taptest / submittest, 4.7.25) are
 //     active tests — taptest synthesizes taps
-//     through the original nativeInjectEvent (whose registration
-//     slot this lib patches with a pass-through hook), and
+//     through the original nativeInjectEvent (whose function
+//     this lib inline-hooks with a pass-through hook — the
+//     product's A64HookFunction mechanism; the registration-slot
+//     patch the lab used at the time never intercepted, proven
+//     on device in the 4.7.27–4.7.33 rounds), and
 //     submittest makes the lab's ONE write invocation
 //     (WordSubmission.Submit with the game's own hinter solution),
 //     which Brandon explicitly opened on 2026-11-30: "The submit
@@ -357,6 +360,7 @@
 #include "got_hook.hpp"
 #include "core.hpp"
 #include "native_finder.hpp"
+#include "And64InlineHook.hpp"
 #include "resolver.hpp"
 #include "sgobf.h"
 #include "solver.hpp"
@@ -969,24 +973,30 @@ static bool InstallSwapHook() {
     return true;
 }
 
-// ---- Input hook (batch-2 gate plumbing) ----
+// ---- Input hook ----
 // UnityPlayer.nativeInjectEvent is the game's single input
-// funnel (device-proven in the product). The lab patches the
-// fnPtr SLOT of its RegisterNatives entries in libunity.so
-// (GOT-style, via native_finder.hpp) to point at a pass-through
-// hook: every real event is forwarded to the original untouched
-// and counted. The original pointers are kept for taptest, which
-// hands synthesized MotionEvents to the ORIGINAL function —
-// exactly the route the rebuild's auto-play would use. Whether
-// ART dispatch actually routes through the patched slot after
-// registration is itself part of the data: the hook-call counter
-// is logged by the gate experiments and once on the framework
-// log if it ever fires.
+// funnel (device-proven in the product). This lib hooks the
+// FUNCTION itself with A64HookFunction (And64InlineHook, the
+// product's mechanism): the function's machine code is patched
+// to detour through a pass-through hook, and the trampoline it
+// hands back runs the original body — so every caller reaches
+// the hook, including ART, which copied the bare fnPtr into
+// the ArtMethod at RegisterNatives time. The lab's earlier
+// approach — patching the fnPtr SLOT in the registration
+// table — never intercepted anything when installed after
+// registration (device-proven: the hook counter stayed 0
+// through whole sessions of real play), so the table is now
+// only READ: the finder locates the fnPtr + signature, and
+// the stub-supplied pointer (SgPayloadInit arg 2) is
+// cross-checked against it. The hook bodies feed the v2 menu
+// (V2FeedInput) and forward to the trampoline; the trampoline
+// pointers are also what autoplay's synthesized events are
+// handed to — exactly the route the product proved.
 //
 // The two registered signatures are the product-proven pair:
 //   (Landroid/view/InputEvent;)Z    -> JNIEnv*, jobject, jobject
 //   (Landroid/view/InputEvent;I)Z   -> + jint
-// Entries with any other signature are logged and NOT patched.
+// Entries with any other signature are logged and NOT hooked.
 
 using InjectFn3 = jboolean (*)(JNIEnv*, jobject, jobject);
 using InjectFn4 = jboolean (*)(JNIEnv*, jobject, jobject, jint);
@@ -1032,200 +1042,156 @@ static void LabFinderEmit(void*, const char* line) {
 }
 static const finder::FinderLog kLabFinderLog{nullptr, &LabFinderEmit};
 
-// 4.7.27 diagnostic: the full /proc/self/maps line whose range
-// contains addr ("" when not found). Used by the input-hook
-// checkpoints to record the registration table's memory layout.
-static std::string LabMapsLineFor(uintptr_t addr) {
-    FILE* f = std::fopen("/proc/self/maps", "r");
-    if (!f) return "";
-    char line[1024];
-    std::string out;
-    while (std::fgets(line, sizeof(line), f)) {
-        lab::MapsEntry e;
-        if (lab::MapsLineContains(line, addr, e)) {
-            out = line;
-            while (!out.empty() &&
-                   (out.back() == '\n' || out.back() == '\r'))
-                out.pop_back();
-            break;
-        }
+// Installs the pass-through hook on the nativeInjectEvent
+// FUNCTION itself (the product's HookInjectAt): A64HookFunction
+// patches the function's machine code and hands back a
+// trampoline that runs the original body, so interception
+// works no matter when the hook is installed — ART copied the
+// fnPtr into the ArtMethod at RegisterNatives time, which is
+// why the lab's table-slot patch never fired (device-proven:
+// the hook counter stayed 0 through whole sessions of real
+// play). The registration table is only READ here (to find the
+// fnPtr + signature, and to cross-check the stub-supplied
+// pointer); nothing writes to it, so the mprotect/permissions
+// hazard of the slot patch is gone with it.
+static bool HookInjectAt(uintptr_t fnPtr, const std::string& signature) {
+    if (signature == "(Landroid/view/InputEvent;)Z") {
+        A64HookFunction((void*)fnPtr, (void*)HookInject3,
+                        (void**)&g_origInject3);
+        return g_origInject3 != nullptr;
     }
-    std::fclose(f);
-    return out;
-}
-
-// 4.7.27 checkpoint 2: the 4.7.25 version restored PROT_READ
-// unconditionally after the write. The diagnosis' suspect #1 is
-// that the registration table lives on a page whose ORIGINAL
-// permissions are writable (runtime-populated table), so the
-// hard-coded PROT_READ restore left it read-only and a later
-// libunity write to the page faulted asynchronously. This build
-// logs both mprotect results and the before/after maps state,
-// and restores the page's ORIGINAL permissions parsed from maps
-// (origProt < 0 = maps lookup failed -> old PROT_READ fallback).
-static bool PatchRegSlot(uintptr_t slotAddr, void* replacement,
-                         int origProt, const std::string& mapsBefore) {
-    LABLOGI("lab: input: patch slot 0x%lx perms-before: %s",
-            (unsigned long)slotAddr,
-            mapsBefore.empty() ? "<no maps line>"
-                               : mapsBefore.c_str());
-    long pageSize = sysconf(_SC_PAGESIZE);
-    uintptr_t page = slotAddr & ~((uintptr_t)pageSize - 1);
-    errno = 0;
-    int r1 = mprotect((void*)page, (size_t)pageSize,
-                      PROT_READ | PROT_WRITE);
-    int e1 = errno;
-    LABLOGI("lab: input: patch slot 0x%lx mprotect(RW) -> %d "
-            "(errno=%d)",
-            (unsigned long)slotAddr, r1, r1 != 0 ? e1 : 0);
-    if (r1 != 0) return false;
-    *(void**)slotAddr = replacement;
-    int restore = origProt >= 0 ? origProt : PROT_READ;
-    errno = 0;
-    int r2 = mprotect((void*)page, (size_t)pageSize, restore);
-    int e2 = errno;
-    LABLOGI("lab: input: patch slot 0x%lx mprotect(restore "
-            "origProt=0x%x) -> %d (errno=%d)",
-            (unsigned long)slotAddr, restore, r2, r2 != 0 ? e2 : 0);
-    std::string after = LabMapsLineFor(slotAddr);
-    LABLOGI("lab: input: patch slot 0x%lx perms-after: %s",
-            (unsigned long)slotAddr,
-            after.empty() ? "<no maps line>" : after.c_str());
-    return true;
+    if (signature == "(Landroid/view/InputEvent;I)Z") {
+        A64HookFunction((void*)fnPtr, (void*)HookInject4,
+                        (void**)&g_origInject4);
+        return g_origInject4 != nullptr;
+    }
+    LABLOGW("v2: input: unexpected nativeInjectEvent signature, "
+            "NOT hooking: %s",
+            signature.c_str());
+    return false;
 }
 
 static void InstallInputHook() {
     if (g_inputHookDone) return;
-    // 4.7.27 diagnostic switch: "off" skips the input hook
-    // entirely; "logonly" (handled below) logs the found entries
-    // and their maps state but never mprotects or writes.
+    // Diagnostic switch kept from the lab: "off" skips the input
+    // hook entirely; "logonly" (handled below) finds and logs
+    // the entries but never hooks. (v2 never starts the lab's
+    // remote-config machinery, so in practice the mode is the
+    // compiled default, kPatch.)
     if (LabInputHookMode() == lab::InputHookMode::kOff) {
-        LABLOGI("lab: input: hook SKIPPED - inputhook=off "
+        LABLOGI("v2: input: hook SKIPPED - inputhook=off "
                 "(diagnostic switch)");
         g_inputHookDone = true;
         return;
     }
     auto entries = finder::FindAllRegisterNatives(
         "libunity.so", "nativeInjectEvent", &kLabFinderLog);
-    if (entries.empty() && g_stubInjectFn) {
-        // Product-proven fallback: locate the entry by the
-        // stub-supplied fnPtr to recover its signature + slot.
-        auto ranges = finder::RangesFor("libunity.so");
-        static const char kName[] = "nativeInjectEvent";
-        for (auto& r : ranges) {
-            if (!r.read || r.end - r.start < 24) continue;
-            for (uintptr_t at = r.start; at <= r.end - 24;
-                 at += sizeof(void*)) {
-                void** entry = (void**)at;
-                if ((uintptr_t)entry[2] != (uintptr_t)g_stubInjectFn)
-                    continue;
-                auto namePtr = (uintptr_t)entry[0];
-                auto sigPtr = (uintptr_t)entry[1];
-                if (!finder::Readable(ranges, namePtr, sizeof(kName)))
-                    continue;
-                if (std::memcmp((const char*)namePtr, kName,
-                                sizeof(kName)) != 0)
-                    continue;
-                if (!finder::Readable(ranges, sigPtr, 2)) continue;
-                const char* sig = (const char*)sigPtr;
-                if (sig[0] != '(') continue;
-                char sigBuf[128] = {0};
-                size_t k = 0;
-                while (k < sizeof(sigBuf) - 1 &&
-                       finder::Readable(ranges, sigPtr + k, 1) &&
-                       sig[k]) {
-                    sigBuf[k] = sig[k];
-                    ++k;
+    // Candidate (fnPtr, signature) pairs, deduped by fnPtr: the
+    // same function must never be inline-hooked twice.
+    std::vector<finder::FoundNative> candidates;
+    auto addCandidate = [&candidates](const finder::FoundNative& f) {
+        for (auto& c : candidates)
+            if (c.fnPtr == f.fnPtr) return;
+        candidates.push_back(f);
+    };
+    for (auto& e : entries) addCandidate(e);
+    if (g_stubInjectFn) {
+        bool match = false;
+        for (auto& c : candidates)
+            if (c.fnPtr == (uintptr_t)g_stubInjectFn) match = true;
+        LABLOGI("v2: input: stub-supplied fnPtr %p %s the "
+                "registration table originals",
+                g_stubInjectFn, match ? "matches" : "does NOT match");
+        if (!match) {
+            // The product's behaviour: the stub-supplied pointer
+            // is authoritative when it validates. Locate its
+            // registration entry to recover the signature, then
+            // hook that very function as well.
+            auto ranges = finder::RangesFor("libunity.so");
+            static const char kName[] = "nativeInjectEvent";
+            bool recovered = false;
+            for (auto& r : ranges) {
+                if (!r.read || r.end - r.start < 24) continue;
+                for (uintptr_t at = r.start; at <= r.end - 24;
+                     at += sizeof(void*)) {
+                    void** entry = (void**)at;
+                    if ((uintptr_t)entry[2] != (uintptr_t)g_stubInjectFn)
+                        continue;
+                    auto namePtr = (uintptr_t)entry[0];
+                    auto sigPtr = (uintptr_t)entry[1];
+                    if (!finder::Readable(ranges, namePtr,
+                                          sizeof(kName)))
+                        continue;
+                    if (std::memcmp((const char*)namePtr, kName,
+                                    sizeof(kName)) != 0)
+                        continue;
+                    if (!finder::Readable(ranges, sigPtr, 2)) continue;
+                    const char* sig = (const char*)sigPtr;
+                    if (sig[0] != '(') continue;
+                    char sigBuf[128] = {0};
+                    size_t k = 0;
+                    while (k < sizeof(sigBuf) - 1 &&
+                           finder::Readable(ranges, sigPtr + k, 1) &&
+                           sig[k]) {
+                        sigBuf[k] = sig[k];
+                        ++k;
+                    }
+                    finder::FoundNative f;
+                    f.valid = true;
+                    f.fnPtr = (uintptr_t)g_stubInjectFn;
+                    f.signature = sigBuf;
+                    addCandidate(f);
+                    recovered = true;
+                    LABLOGI("v2: input: stub-supplied fnPtr %p "
+                            "validated against its registration "
+                            "entry (signature '%s') - hooking it, "
+                            "as the product does",
+                            g_stubInjectFn, sigBuf);
+                    break;
                 }
-                finder::FoundNative f;
-                f.valid = true;
-                f.fnPtr = (uintptr_t)g_stubInjectFn;
-                f.slotAddr = at + 2 * sizeof(void*);
-                f.signature = sigBuf;
-                entries.push_back(f);
-                LABLOGI("lab: input: entry recovered via "
-                        "stub-supplied fnPtr %p (signature '%s')",
-                        g_stubInjectFn, sigBuf);
-                break;
+                if (recovered) break;
             }
-            if (!entries.empty()) break;
+            if (!recovered)
+                LABLOGW("v2: input: stub-supplied fnPtr %p has no "
+                        "locatable registration entry - NOT "
+                        "hooking it",
+                        g_stubInjectFn);
         }
     }
-    // 4.7.27 checkpoint 1 (pre-patch): for each found entry, log
-    // the slot address, fnPtr, signature, and the /proc/self/maps
-    // line containing the slot (range, perms, path). The parsed
-    // original page permissions ride along to PatchRegSlot.
-    std::vector<std::string> entryMaps(entries.size());
-    std::vector<int> entryProt(entries.size(), -1);
-    for (size_t i = 0; i < entries.size(); ++i) {
-        auto& e = entries[i];
-        entryMaps[i] = LabMapsLineFor(e.slotAddr);
-        lab::MapsEntry me;
-        if (!entryMaps[i].empty() &&
-            lab::ParseMapsLine(entryMaps[i], me))
-            entryProt[i] = lab::ProtFromPerms(me.perms);
-        LABLOGI("lab: input: entry slot=0x%lx fnPtr=0x%lx sig='%s'",
-                (unsigned long)e.slotAddr, (unsigned long)e.fnPtr,
-                e.signature.c_str());
-        LABLOGI("lab: input: maps for slot 0x%lx: %s",
-                (unsigned long)e.slotAddr,
-                entryMaps[i].empty() ? "<no maps line>"
-                                     : entryMaps[i].c_str());
+    for (auto& e : candidates) {
+        LABLOGI("v2: input: entry fnPtr=0x%lx sig='%s'",
+                (unsigned long)e.fnPtr, e.signature.c_str());
     }
     if (LabInputHookMode() == lab::InputHookMode::kLogOnly) {
-        LABLOGI("lab: input: logonly mode - %zu entries logged, "
-                "NOT patching (diagnostic switch)",
-                entries.size());
+        LABLOGI("v2: input: logonly mode - %zu entries logged, "
+                "NOT hooking (diagnostic switch)",
+                candidates.size());
         g_inputHookDone = true;
         return;
     }
-    int patched3 = 0, patched4 = 0, skipped = 0;
-    size_t entryIdx = 0;
-    for (auto& e : entries) {
-        size_t myIdx = entryIdx++;
-        void* hook = nullptr;
+    int hooked3 = 0, hooked4 = 0, skipped = 0;
+    for (auto& e : candidates) {
         bool is3 = e.signature == "(Landroid/view/InputEvent;)Z";
         bool is4 = e.signature == "(Landroid/view/InputEvent;I)Z";
-        if (is3) {
-            hook = (void*)HookInject3;
-            if (!g_origInject3) g_origInject3 = (InjectFn3)e.fnPtr;
-        } else if (is4) {
-            hook = (void*)HookInject4;
-            if (!g_origInject4) g_origInject4 = (InjectFn4)e.fnPtr;
-        } else {
+        if (!is3 && !is4) {
             ++skipped;
-            LABLOGW("lab: input: unknown nativeInjectEvent "
-                    "signature '%s' - entry NOT patched",
+            LABLOGW("v2: input: unknown nativeInjectEvent "
+                    "signature '%s' - entry NOT hooked",
                     e.signature.c_str());
             continue;
         }
-        void* cur = *(void**)e.slotAddr;
-        if (cur == hook) {  // already patched by an earlier try
-            if (is3) ++patched3; else ++patched4;
-            continue;
-        }
-        if (PatchRegSlot(e.slotAddr, hook, entryProt[myIdx],
-                         entryMaps[myIdx])) {
-            if (is3) ++patched3; else ++patched4;
+        if (HookInjectAt(e.fnPtr, e.signature)) {
+            if (is3) ++hooked3; else ++hooked4;
         } else {
             ++skipped;
-            LABLOGW("lab: input: slot patch FAILED at 0x%lx",
-                    (unsigned long)e.slotAddr);
         }
     }
-    if (g_stubInjectFn) {
-        bool match =
-            (void*)g_origInject3 == g_stubInjectFn ||
-            (void*)g_origInject4 == g_stubInjectFn;
-        LABLOGI("lab: input: stub-supplied fnPtr %p %s the "
-                "registration table originals",
-                g_stubInjectFn, match ? "matches" : "does NOT match");
-    }
-    LABLOGI("lab: input hook: entries=%zu patched(3-arg)=%d "
-            "patched(4-arg)=%d skipped=%d orig3=%p orig4=%p",
-            entries.size(), patched3, patched4, skipped,
+    LABLOGI("v2: input hook: entries=%zu hooked(3-arg)=%d "
+            "hooked(4-arg)=%d skipped=%d orig3=%p orig4=%p "
+            "(inline hook on the function itself)",
+            candidates.size(), hooked3, hooked4, skipped,
             (void*)g_origInject3, (void*)g_origInject4);
-    g_inputHookInstalled = (patched3 + patched4) > 0;
+    g_inputHookInstalled = (hooked3 + hooked4) > 0;
     g_inputHookDone = g_inputHookInstalled;
 }
 
@@ -11191,11 +11157,12 @@ static void Bootstrap() {
         LABLOGE("lab: eglSwapBuffers hook FAILED - screenshots "
                 "unavailable, experiments continue");
 
-    // Input hook (batch 2): patch the nativeInjectEvent
-    // registration slots. Retried for ~20 s — the registration
-    // table can lag libunity's load. Failure is not fatal: the
-    // read-only experiments do not need it, and the gate
-    // experiments log the failure in their own files.
+    // Input hook: inline-hook the nativeInjectEvent function
+    // itself (see the input-hook section above). Retried for
+    // ~20 s — the registration table the finder reads can lag
+    // libunity's load. Failure is not fatal: the readers do not
+    // need it, but the menu then gets no input and autoplay
+    // cannot synthesize events.
     for (int i = 0; i < 40 && !g_inputHookDone; ++i) {
         InstallInputHook();
         if (g_inputHookDone) break;
@@ -11203,8 +11170,9 @@ static void Bootstrap() {
     }
     if (!g_inputHookInstalled &&
         LabInputHookMode() == lab::InputHookMode::kPatch)
-        LABLOGW("lab: input hook NOT installed - taptest cannot "
-                "synthesize (see the finder lines above)");
+        LABLOGW("v2: input hook NOT installed - menu input and "
+                "autoplay synthesis unavailable (see the finder "
+                "lines above)");
 
     if (!WaitForLib("libil2cpp.so", 240)) {
         LABLOGE("lab: libil2cpp.so never appeared - experiments dark");
@@ -11248,9 +11216,11 @@ static std::atomic<bool> g_initStarted{false};
 
 // Payload entry point (ABI unchanged so the existing lab stub
 // loads this lib as-is). The second argument is the stub's
-// nativeInjectEvent pointer: the lab cross-checks it against the
-// registration table (and can recover the entry from it), while
-// the table scan remains the primary source of the originals.
+// nativeInjectEvent pointer: v2 cross-checks it against the
+// registration table, and (the product's behaviour) hooks that
+// very function when it validates — the table scan is the other
+// source of the entry to inline-hook. The "originals" the hooks
+// forward to are the A64HookFunction trampolines.
 extern "C" JNIEXPORT int JNICALL
 SgPayloadInit(JavaVM* vm, void* nativeInjectFn) {
     if (!vm) return -1;

@@ -7,8 +7,9 @@
 // product logic). Lab extension over the product copy: validated
 // entries also report the ADDRESS of the fnPtr slot inside the
 // registration table (slotAddr), and FindAllRegisterNatives
-// collects every validated entry for a name — the lab's input
-// hook patches that slot GOT-style (see lab_main.cpp).
+// collects every validated entry for a name. (The lab's input
+// hook patched that slot GOT-style; v2 only READS the table —
+// fnPtr + signature — and inline-hooks the function itself.)
 
 #include <cstdarg>
 #include <cstdint>
