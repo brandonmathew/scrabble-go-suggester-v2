@@ -1,0 +1,19 @@
+# Build output
+build/
+build_*/
+*.so
+*.o
+
+# Generated at build time — never commit
+sg_seed.h
+sg_font_generated.h
+webhook_generated.hpp
+
+# Game dumps are pipeline outputs, not source
+dump/
+dumps/
+*.apk
+
+# Secrets / signing
+*.keystore
+*.jks
