@@ -103,6 +103,17 @@ struct BoardIn {
     uint8_t tm[225];
     uint8_t wm[225];
     bool start[225];
+    // Per-square score override (Adventure golden tiles):
+    // -1 = none; otherwise an existing tile on the square
+    // scores this instead of its face value, and the value
+    // replaces the letter score before premiums in cross
+    // sums. Premiums never apply to existing tiles, so this
+    // is a plain substitution for board tiles.
+    int scoreOverride[225];
+    // Blocked squares (Adventure Template Invalid): can
+    // never hold a tile — words may neither be placed on
+    // them nor pass through them.
+    bool blocked[225];
     bool bingo = true;
     BoardIn() {
         std::memset(letter, -1, sizeof(letter));
@@ -110,9 +121,18 @@ struct BoardIn {
         std::memset(tm, 1, sizeof(tm));
         std::memset(wm, 1, sizeof(wm));
         std::memset(start, 0, sizeof(start));
+        for (int i = 0; i < 225; ++i) scoreOverride[i] = -1;
+        std::memset(blocked, 0, sizeof(blocked));
     }
     int FaceValue(int idx) const {
         return letter[idx] < 0 ? 0 : (blank[idx] ? 0 : LetterValue(letter[idx]));
+    }
+    // What an existing tile on idx contributes to any word
+    // through it: its score override when it has one, else
+    // its face value.
+    int ScoreValue(int idx) const {
+        return scoreOverride[idx] >= 0 ? scoreOverride[idx]
+                                       : FaceValue(idx);
     }
 };
 
@@ -122,6 +142,9 @@ struct Move {
     int row = 0, col = 0;
     bool down = false;
     std::string uses;
+    // Parallel to uses: '1' where the placed tile carried a
+    // score override (a golden rack tile), '0' otherwise.
+    std::string usesOv;
     int tilesUsed = 0;
     std::string placeKey;
     int cellR = 0, cellC = 0;
@@ -136,8 +159,14 @@ struct Solver {
     bool hasCross[225];
     bool anchor[225];
     bool boardEmpty = true;
-    int rackCount[26];
-    int rackBlanks = 0;
+    // Rack as tile instances (not counts) so a per-slot
+    // score override (a golden rack tile) stays attached to
+    // the tile that carries it: rkLetter -1 = blank tile,
+    // rkOverride -1 = no override.
+    int rkLetter[16];
+    int rkOverride[16];
+    bool rkUsed[16];
+    int rkCount = 0;
     std::vector<Move> moves;
 
     void ComputeCrossChecks() {
@@ -147,7 +176,7 @@ struct Solver {
                 crossMask[idx] = 0x3FFFFFFu;
                 crossSum[idx] = 0;
                 hasCross[idx] = false;
-                if (b.letter[idx] >= 0) continue;
+                if (b.letter[idx] >= 0 || b.blocked[idx]) continue;
                 int up = r - 1;
                 while (up >= 0 && b.letter[up * b.W + c] >= 0) --up;
                 int down = r + 1;
@@ -159,11 +188,11 @@ struct Solver {
                 std::string pre, post;
                 for (int rr = up + 1; rr < r; ++rr) {
                     pre += (char)('a' + b.letter[rr * b.W + c]);
-                    sum += b.FaceValue(rr * b.W + c);
+                    sum += b.ScoreValue(rr * b.W + c);
                 }
                 for (int rr = r + 1; rr < down; ++rr) {
                     post += (char)('a' + b.letter[rr * b.W + c]);
-                    sum += b.FaceValue(rr * b.W + c);
+                    sum += b.ScoreValue(rr * b.W + c);
                 }
                 crossSum[idx] = sum;
                 uint32_t mask = 0;
@@ -185,7 +214,7 @@ struct Solver {
             for (int c = 0; c < b.W; ++c) {
                 int idx = r * b.W + c;
                 bool a = false;
-                if (b.letter[idx] < 0) {
+                if (b.letter[idx] < 0 && !b.blocked[idx]) {
                     if (boardEmpty) {
                         a = b.start[idx];
                     } else {
@@ -205,6 +234,7 @@ struct Solver {
     int placedIdx[16];
     int placedLetter[16];
     bool placedBlank[16];
+    bool placedOv[16];
 
     void Record(int r, int startC, int len, int placed, int mainSum,
                 int wmProd, int crossTotal) {
@@ -215,6 +245,9 @@ struct Solver {
                   (placed == 7 && b.bingo ? 50 : 0);
         m.tilesUsed = placed;
         m.uses.assign(usesBuf, usesBuf + placed);
+        m.usesOv.clear();
+        for (int i = 0; i < placed; ++i)
+            m.usesOv += placedOv[i] ? '1' : '0';
         if (transposed) {
             m.row = startC;
             m.col = r;
@@ -258,8 +291,18 @@ struct Solver {
             wordBuf[len] = (char)('a' + l);
             Extend(r, c + 1, Dawg::Child(dawg.nodes[e]), len + 1,
                    Dawg::EndOfWord(dawg.nodes[e]), placed,
-                   mainSum + b.FaceValue(idx), wmProd, crossTotal, true,
+                   mainSum + b.ScoreValue(idx), wmProd, crossTotal, true,
                    startC, coverCol);
+            return;
+        }
+        if (b.blocked[idx]) {
+            // A blocked square can never hold a tile: a
+            // word may end in front of it, never on or
+            // through it.
+            if (wordEndsHere && placed >= 1 && len >= 2 && connected &&
+                covers())
+                Record(r, startC, len, placed, mainSum, wmProd,
+                       crossTotal);
             return;
         }
         if (wordEndsHere && placed >= 1 && len >= 2 && connected && covers())
@@ -273,35 +316,66 @@ struct Solver {
             uint32_t n = dawg.nodes[i];
             int l = Dawg::Letter(n);
             if (mask & (1u << l)) {
-                int v = LetterValue(l);
-                int crossAdd = hasCross[idx] ? (crossSum[idx] + v * tm) * wm : 0;
-                if (rackCount[l] > 0) {
-                    rackCount[l]--;
+                // Real-tile placements: one branch per
+                // DISTINCT score override among the unused
+                // rack tiles of this letter (normally a
+                // single branch — every tile plain; a golden
+                // tile of the same letter adds one more). The
+                // placed tile's value is its override when it
+                // has one, else the letter value; the square's
+                // letter multiplier applies on top of either,
+                // then the word multipliers (the standard
+                // rule — word-multiplier stacking on an
+                // override is device-proven; the score net
+                // guards the rest).
+                int seenOv[16];
+                int nSeenOv = 0;
+                for (int t = 0; t < rkCount; ++t) {
+                    if (rkUsed[t] || rkLetter[t] != l) continue;
+                    int ov = rkOverride[t];
+                    bool dup = false;
+                    for (int s = 0; s < nSeenOv; ++s)
+                        if (seenOv[s] == ov) { dup = true; break; }
+                    if (dup) continue;
+                    seenOv[nSeenOv++] = ov;
+                    rkUsed[t] = true;
+                    int v = ov >= 0 ? ov : LetterValue(l);
+                    int crossAdd = hasCross[idx]
+                                       ? (crossSum[idx] + v * tm) * wm
+                                       : 0;
                     wordBuf[len] = (char)('a' + l);
                     usesBuf[placed] = (char)('A' + l);
                     placedIdx[placed] = idx;
                     placedLetter[placed] = l;
                     placedBlank[placed] = false;
+                    placedOv[placed] = ov >= 0;
                     Extend(r, c + 1, Dawg::Child(n), len + 1,
                            Dawg::EndOfWord(n), placed + 1,
                            mainSum + v * tm, wmProd * wm,
                            crossTotal + crossAdd,
                            connected || anchor[idx], startC, coverCol);
-                    rackCount[l]++;
+                    rkUsed[t] = false;
                 }
-                if (rackBlanks > 0) {
-                    rackBlanks--;
+                // Blank placement: any unused blank tile
+                // (interchangeable — one branch). A blank
+                // scores 0 as any letter; overrides never
+                // apply to blanks.
+                for (int t = 0; t < rkCount; ++t) {
+                    if (rkUsed[t] || rkLetter[t] >= 0) continue;
+                    rkUsed[t] = true;
                     wordBuf[len] = (char)('a' + l);
                     usesBuf[placed] = (char)('a' + l);
                     placedIdx[placed] = idx;
                     placedLetter[placed] = l;
                     placedBlank[placed] = true;
+                    placedOv[placed] = false;
                     Extend(r, c + 1, Dawg::Child(n), len + 1,
                            Dawg::EndOfWord(n), placed + 1,
                            mainSum, wmProd * wm, crossTotal +
                                (hasCross[idx] ? crossSum[idx] * wm : 0),
                            connected || anchor[idx], startC, coverCol);
-                    rackBlanks++;
+                    rkUsed[t] = false;
+                    break;
                 }
             }
             if (Dawg::LastChild(n)) break;
@@ -327,15 +401,26 @@ struct Solver {
         }
     }
 
+    // rackOverride is parallel to rackTiles (-1 = no
+    // override; a short or empty vector means no overrides
+    // at all). Overrides on blank tiles are ignored: a
+    // blank scores 0 as any letter.
     std::vector<Move> SolveWithDawg(const BoardIn& in,
                                     const std::vector<int>& rackTiles,
+                                    const std::vector<int>& rackOverride,
                                     int topN, const Dawg& d) {
         moves.clear();
-        std::memset(rackCount, 0, sizeof(rackCount));
-        rackBlanks = 0;
-        for (int t : rackTiles) {
-            if (t < 0) rackBlanks++;
-            else if (t < 26) rackCount[t]++;
+        rkCount = 0;
+        for (size_t i = 0; i < rackTiles.size() && rkCount < 16; ++i) {
+            int t = rackTiles[i];
+            if (t >= 26) continue;
+            rkLetter[rkCount] = t;
+            rkOverride[rkCount] =
+                (i < rackOverride.size() && t >= 0)
+                    ? rackOverride[i]
+                    : -1;
+            rkUsed[rkCount] = false;
+            ++rkCount;
         }
         dawg = d;
         b = in;
@@ -352,6 +437,8 @@ struct Solver {
                 t.tm[dst] = in.tm[src];
                 t.wm[dst] = in.wm[src];
                 t.start[dst] = in.start[src];
+                t.scoreOverride[dst] = in.scoreOverride[src];
+                t.blocked[dst] = in.blocked[src];
                 t.bingo = in.bingo;
             }
         b = t;
@@ -418,6 +505,13 @@ struct Solver {
                   });
         if ((int)moves.size() > topN) moves.resize((size_t)topN);
         return moves;
+    }
+
+    std::vector<Move> SolveWithDawg(const BoardIn& in,
+                                    const std::vector<int>& rackTiles,
+                                    int topN, const Dawg& d) {
+        return SolveWithDawg(in, rackTiles, std::vector<int>(),
+                             topN, d);
     }
 
     std::vector<Move> Solve(const BoardIn& in, const std::vector<int>& rackTiles,

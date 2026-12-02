@@ -2611,32 +2611,40 @@ static std::string PlaceSquaresStr(void* layout) {
 // field cannot be resolved at all, returns the
 // "<unreadable: template field>" line ONCE per session
 // (keyed on the parcel) and "" afterwards — never a guess.
+// One-time resolution of the SquareModel Template field
+// (by name; dump offset 0x18) and the service's squares
+// dictionary offsets, shared by PlaceSpecialsStr and the
+// solver's blocked-square walk.
+static void PlaceResolveSquares() {
+    auto& P = g_place;
+    if (P.sqTried) return;
+    P.sqTried = true;
+    Core& R = CoreRef();
+    P.kSquareModel = Api().FindClassInAnyImage(
+        "Scrabble.Client.Modules.Board.Logic", "SquareModel");
+    if (P.kSquareModel) {
+        P.oSqTemplate = Api().FieldOffsetQuiet(
+            P.kSquareModel, "<Template>k__BackingField");
+        if (P.oSqTemplate >= 0 && P.oSqTemplate != 0x18)
+            LABLOGW("lab: offset SquareModel.Template = "
+                    "0x%x (dump said 0x18) - using the "
+                    "by-name offset",
+                    P.oSqTemplate);
+    }
+    if (R.kGameService) {
+        P.oSvcDefSquares = LabOff(
+            R.kGameService, "<DefaultSquares>k__BackingField",
+            0x50, "svc DefaultSquares");
+        P.oSvcCusSquares = LabOff(
+            R.kGameService, "<CustomSquares>k__BackingField",
+            0x58, "svc CustomSquares");
+    }
+}
+
 static std::string PlaceSpecialsStr(void* svc, void* parcel,
                                     int want) {
     auto& P = g_place;
-    if (!P.sqTried) {
-        P.sqTried = true;
-        Core& R = CoreRef();
-        P.kSquareModel = Api().FindClassInAnyImage(
-            "Scrabble.Client.Modules.Board.Logic", "SquareModel");
-        if (P.kSquareModel) {
-            P.oSqTemplate = Api().FieldOffsetQuiet(
-                P.kSquareModel, "<Template>k__BackingField");
-            if (P.oSqTemplate >= 0 && P.oSqTemplate != 0x18)
-                LABLOGW("lab: offset SquareModel.Template = "
-                        "0x%x (dump said 0x18) - using the "
-                        "by-name offset",
-                        P.oSqTemplate);
-        }
-        if (R.kGameService) {
-            P.oSvcDefSquares = LabOff(
-                R.kGameService, "<DefaultSquares>k__BackingField",
-                0x50, "svc DefaultSquares");
-            P.oSvcCusSquares = LabOff(
-                R.kGameService, "<CustomSquares>k__BackingField",
-                0x58, "svc CustomSquares");
-        }
-    }
+    PlaceResolveSquares();
     if (P.oSqTemplate < 0 || !PtrOk(svc)) {
         if (P.specialsFailParcel != parcel) {
             P.specialsFailParcel = parcel;
@@ -8471,17 +8479,262 @@ static bool AutoPickerDeepWalk(
     return true;
 }
 
+// Solver blocked squares (5.0.0-lab.4): the SquareModel
+// Template census (PlaceSpecialsStr's walk, same product
+// dictionary-choice rule) read for the solver — Template
+// Invalid (9) squares are marked blocked in BoardIn, so
+// the solver never places on or through them. Returns the
+// blocked count, or -1 when the Template field or the
+// dictionaries are unreadable (nothing is blocked on a
+// guess; PlaceSpecialsStr logs that failure once per
+// session on the placement path).
+static int AutoMarkBlockedSquares(void* svc, int want,
+                                  solver::BoardIn& in) {
+    auto& P = g_place;
+    PlaceResolveSquares();
+    if (P.oSqTemplate < 0 || !PtrOk(svc)) return -1;
+    auto collect = [&](int off,
+                       std::vector<std::pair<int, int>>& out) {
+        out.clear();
+        if (off < 0) return;
+        void* dict = ReadPtr(svc, off);
+        if (!PtrOk(dict)) return;
+        ForEachEntry(dict, true, DictLayout(),
+                     [&](int, void* keyPtr, void* valObj) {
+                         if (!PtrOk(valObj)) return;
+                         int idx = (int)(uintptr_t)keyPtr;
+                         int tmpl = ReadInt(valObj, P.oSqTemplate);
+                         out.push_back({idx, tmpl});
+                     });
+    };
+    std::vector<std::pair<int, int>> defPairs, cusPairs;
+    collect(P.oSvcDefSquares, defPairs);
+    collect(P.oSvcCusSquares, cusPairs);
+    const std::vector<std::pair<int, int>>& chosen =
+        ((int)cusPairs.size() == want &&
+         (int)defPairs.size() != want)
+            ? cusPairs
+            : defPairs;
+    int n = 0;
+    for (auto& pr : chosen) {
+        if (pr.second == 9 && pr.first >= 0 && pr.first < want &&
+            pr.first < 225 && !in.blocked[pr.first]) {
+            in.blocked[pr.first] = true;
+            ++n;
+        }
+    }
+    return n;
+}
+
+// Adventure golden rack overrides (5.0.0-lab.4). Where a
+// PRE-PLAY golden rack tile's override is readable —
+// settled from the dump, not assumed:
+//   * Route (a), rack Tile objects: DOES NOT EXIST in
+//     this build. BoardModel._rackTilesFromDTO @0x1F0 is
+//     a List<string> (dump.cs line 103872) and the parcel
+//     rack, ScrabblePlayerStateDataParcel.Rack @0x20, is
+//     also a List<string> (dump.cs line 635686). Tile
+//     .ScoreOverride @0x34 lives only on Tile — the BOARD
+//     tile class in BoardState.Tiles — and on the
+//     transient TransferTile @0x16 created at play time.
+//     There are no rack Tile objects to read.
+//   * Route (b), the parcel: GoldenTileDataParcel
+//     .GeneratedTilesPerPlayer @0x18 maps user id -> a
+//     list of GoldenTile {SourceBoardIndex @0x10, Letter
+//     @0x18, Score @0x20} — the only pre-play source.
+//     Matched to rack slots by letter below; when two
+//     rack slots hold the golden letter, the override
+//     applies to one slot and the ambiguity is logged.
+// Returns true when the session composes the Adventures
+// module (callers log only then). rackOverride comes
+// back parallel to rackTiles, -1 = no override. No
+// source -> no override; nothing is ever invented.
+static bool V2GoldenRackOverrides(
+    const DragSnap& S, const std::vector<int>& rackTiles,
+    std::vector<int>& rackOverride, std::string& parcelStr,
+    std::string& matchStr) {
+    rackOverride.assign(rackTiles.size(), -1);
+    parcelStr.clear();
+    matchStr.clear();
+    AdvResolveClasses();
+    Core& R = CoreRef();
+    void* progress = (PtrOk(S.bm) && R.oBmProgress >= 0)
+                         ? ReadPtr(S.bm, R.oBmProgress)
+                         : nullptr;
+    if (!LabFindModule(progress, g_adv.kAdvModule))
+        return false;
+    void* mod = LabFindModule(progress, g_adv.kGoldenModule);
+    if (!mod) {
+        parcelStr = "<absent: golden module not in session>";
+        return true;
+    }
+    void* p = ReadPtr(
+        mod, AdvOff(mod, "_goldenTiles", 0x28,
+                    "GoldenTileGameModule._goldenTiles"));
+    if (!PtrOk(p)) {
+        parcelStr = "<absent: golden parcel>";
+        return true;
+    }
+    void* dict = ReadPtr(
+        p, AdvOff(p, "<GeneratedTilesPerPlayer>k__BackingField",
+                  0x18,
+                  "GoldenTileDataParcel.GeneratedTilesPerPlayer"));
+    std::vector<std::pair<int, void*>> players;
+    if (!PtrOk(dict) || !AdvDictIntPtr(dict, players)) {
+        parcelStr = "<unreadable: generated tiles dict>";
+        return true;
+    }
+    void* mine = nullptr;
+    for (auto& kv : players)
+        if (kv.first == S.selfId) mine = kv.second;
+    if (!mine) {
+        parcelStr = "none (local player has no golden tiles)";
+        return true;
+    }
+    int tsz = 0;
+    void* items = ListItems(mine, &tsz);
+    if (!items) {
+        parcelStr = "<unreadable: golden tile list>";
+        return true;
+    }
+    struct Entry {
+        char letter;
+        int score;
+    };
+    std::vector<Entry> entries;
+    std::string pstr;
+    int cap = tsz < 32 ? tsz : 32;
+    for (int i = 0; i < cap; ++i) {
+        void* t = ArrayElemPtr(items, (uint32_t)i);
+        if (!PtrOk(t)) continue;
+        int src = ReadInt(
+            t, AdvOff(t, "<SourceBoardIndex>k__BackingField",
+                      0x10, "GoldenTile.SourceBoardIndex"));
+        std::string letter = AdvReadStr(
+            t, AdvOff(t, "<Letter>k__BackingField", 0x18,
+                      "GoldenTile.Letter"));
+        int sc = ReadInt(
+            t, AdvOff(t, "<Score>k__BackingField", 0x20,
+                      "GoldenTile.Score"));
+        if (!pstr.empty()) pstr += " ";
+        pstr += std::to_string(src) + ":'" + letter +
+                "':" + std::to_string(sc);
+        if (letter.size() == 1 && sc > 0) {
+            char lc = (char)std::tolower((unsigned char)letter[0]);
+            if (lc >= 'a' && lc <= 'z')
+                entries.push_back({lc, sc});
+        }
+    }
+    parcelStr = pstr.empty() ? "none (empty list)"
+                             : ("{" + pstr + "}");
+    for (auto& e : entries) {
+        int li = e.letter - 'a';
+        int first = -1, count = 0;
+        for (size_t i = 0; i < rackTiles.size(); ++i) {
+            if (rackOverride[i] < 0 && rackTiles[i] == li) {
+                if (first < 0) first = (int)i;
+                ++count;
+            }
+        }
+        char buf[160];
+        if (first < 0) {
+            std::snprintf(buf, sizeof(buf),
+                          " '%c':%d unmatched (letter not in "
+                          "rack);",
+                          e.letter, e.score);
+        } else {
+            rackOverride[first] = e.score;
+            if (count > 1)
+                std::snprintf(buf, sizeof(buf),
+                              " '%c':%d -> slot %d (ambiguous: "
+                              "%d rack slots hold '%c');",
+                              e.letter, e.score, first, count,
+                              e.letter);
+            else
+                std::snprintf(buf, sizeof(buf),
+                              " '%c':%d -> slot %d;", e.letter,
+                              e.score, first);
+        }
+        matchStr += buf;
+    }
+    return true;
+}
+
+// DailyPointsDataParcel.ScoreScalar for the refusal
+// check (5.0.0-lab.4): the same chain AdvLogDailyPoints
+// logs (DailyPointsModule -> <_config>k__BackingField
+// @0x38 -> ScoreScalar @0x10). False = unreadable or
+// absent, which the caller treats as "no refusal" —
+// only a successfully read scalar != 1 refuses.
+static bool V2ReadScoreScalar(const DragSnap& S, float& out) {
+    AdvResolveClasses();
+    Core& R = CoreRef();
+    void* progress = (PtrOk(S.bm) && R.oBmProgress >= 0)
+                         ? ReadPtr(S.bm, R.oBmProgress)
+                         : nullptr;
+    void* mod = LabFindModule(progress, g_adv.kDailyModule);
+    if (!mod) return false;
+    void* p = ReadPtr(
+        mod, AdvOff(mod, "<_config>k__BackingField", 0x38,
+                    "DailyPointsModule._config"));
+    if (!PtrOk(p)) return false;
+    float s = AdvReadFloat(
+        p, AdvOff(p, "<ScoreScalar>k__BackingField", 0x10,
+                  "DailyPointsDataParcel.ScoreScalar"));
+    if (!(s > 0.0f) || s > 1000.0f) return false;  // NaN fails >
+    out = s;
+    return true;
+}
+
+// Log line for the open residue (5.0.0-lab.4): a move
+// that places a score-override (golden) tile on a
+// letter-premium square. Word-multiplier stacking on
+// an override is device-proven; whether the DL/TL
+// letter multiplier also stacks is not — the solver
+// applies the standard rule (it does), the score net
+// guards, and this line lets a device log settle it.
+static void V2LogOverridePremium(const solver::Move& m,
+                                 const solver::BoardIn& boardIn,
+                                 int W, const char* logId) {
+    if (m.usesOv.find('1') == std::string::npos) return;
+    int placed = 0;
+    for (size_t i = 0; i < m.word.size(); ++i) {
+        int r = m.row + (m.down ? (int)i : 0);
+        int c = m.col + (m.down ? 0 : (int)i);
+        int idx = r * W + c;
+        if (idx < 0 || idx >= 225) continue;
+        if (boardIn.letter[idx] >= 0) continue;
+        if (placed < (int)m.usesOv.size() &&
+            m.usesOv[placed] == '1' && boardIn.tm[idx] > 1)
+            LabWrite(logId,
+                     "%s: golden override tile placed on "
+                     "letter-premium square idx=%d tm=%d "
+                     "(letter-multiplier stacking on an "
+                     "override is unproven - the verdict "
+                     "settles it)",
+                     logId, idx, (int)boardIn.tm[idx]);
+        ++placed;
+    }
+}
+
 // Board letters + blank flags per cell for the solver
-// (DragReadBoard's array walk, plus Tile.IsBlank).
+// (DragReadBoard's array walk, plus Tile.IsBlank), and —
+// 5.0.0-lab.4 — each tile's ScoreOverride (Tile
+// .ScoreOverride @0x34, Nullable<ushort>: hasValue byte at
+// +0, value at +2; the Adventure golden-tile channel the
+// reader block already resolves for its log lines) into
+// overrides[bi] (-1 = none).
 static bool AutoReadTiles(void* parcel, int W, int H,
                           std::vector<int>& letters,
-                          std::vector<char>& blanks) {
+                          std::vector<char>& blanks,
+                          std::vector<int>& overrides) {
     Core& R = CoreRef();
     DragShared& D = g_drag;
     AutoShared& A = g_auto;
     int total = W * H;
     letters.assign((size_t)total, -1);
     blanks.assign((size_t)total, 0);
+    overrides.assign((size_t)total, -1);
     if (!PtrOk(parcel) || D.oParcelState < 0 || D.oStateTiles < 0)
         return false;
     void* state = ReadPtr(parcel, D.oParcelState);
@@ -8490,6 +8743,8 @@ static bool AutoReadTiles(void* parcel, int W, int H,
     if (!PtrOk(tiles) || !IsArrayObj(tiles)) return false;
     uint32_t n = ArrayLen(tiles);
     if (n > 4096) return false;
+    static void* s_tileClass = nullptr;
+    static int s_oTileOverride = -1;
     for (uint32_t i = 0; i < n; ++i) {
         void* t = ArrayElemPtr(tiles, i);
         if (!PtrOk(t)) continue;
@@ -8497,6 +8752,21 @@ static bool AutoReadTiles(void* parcel, int W, int H,
                      ? ReadInt(t, D.oTileBoardIndex)
                      : -1;
         if (bi < 0 || bi >= total) continue;
+        void* tc = Api().object_get_class
+                       ? Api().object_get_class(t)
+                       : nullptr;
+        if (tc && tc != s_tileClass) {
+            s_tileClass = tc;
+            s_oTileOverride = LabOff(
+                tc, "<ScoreOverride>k__BackingField", 0x34,
+                "Tile.ScoreOverride");
+        }
+        if (s_oTileOverride >= 0) {
+            const unsigned char* raw =
+                (const unsigned char*)t + s_oTileOverride;
+            if (raw[0])  // Nullable hasValue
+                overrides[bi] = (int)(raw[2] | (raw[3] << 8));
+        }
         void* ls = ReadPtr(t, R.oTileContent + 8);
         std::string letter = ls ? Api().ReadString(ls) : "";
         char c = letter.empty()
@@ -8962,7 +9232,9 @@ static bool AutoRunCycle(const char* logId, const DragSnap& S,
     solver::BoardIn boardIn;
     std::vector<int> letters;
     std::vector<char> blanks;
-    if (!AutoReadTiles(S.parcel, S.W, S.H, letters, blanks)) {
+    std::vector<int> boardOverrides;
+    if (!AutoReadTiles(S.parcel, S.W, S.H, letters, blanks,
+                       boardOverrides)) {
         LabWrite(logId,
                  "%s: ABORT board tiles unreadable at "
                  "solve time",
@@ -8974,6 +9246,7 @@ static bool AutoRunCycle(const char* logId, const DragSnap& S,
     for (int i = 0; i < S.W * S.H; ++i) {
         boardIn.letter[i] = letters[i];
         boardIn.blank[i] = blanks[i] ? 1 : 0;
+        boardIn.scoreOverride[i] = boardOverrides[i];
     }
     int floatMerged = 0, changeMerged = 0;
     std::string bfail;
@@ -8988,6 +9261,11 @@ static bool AutoRunCycle(const char* logId, const DragSnap& S,
     LabWrite(logId,
              "%s: premiums merged floating=%d changing=%d", logId,
              floatMerged, changeMerged);
+    int blockedN = AutoMarkBlockedSquares(S.svc, S.W * S.H,
+                                          boardIn);
+    if (blockedN > 0)
+        LabWrite(logId, "%s: blocked squares=%d", logId,
+                 blockedN);
     void* header = ReadPtr(S.bm, R.oBmGameHeader);
     int locale = (PtrOk(header) && R.oHeaderLocale >= 0)
                      ? ReadInt(header, R.oHeaderLocale)
@@ -9018,9 +9296,31 @@ static bool AutoRunCycle(const char* logId, const DragSnap& S,
         C.failReason = "rack tile unreadable";
         return false;
     }
+    // Adventure golden rack overrides (5.0.0-lab.4): the
+    // parcel route — the dump holds no rack Tile objects
+    // (see V2GoldenRackOverrides). Logged per solve in
+    // Adventure so the first device log settles the route.
+    std::vector<int> rackOverride;
+    {
+        std::string parcelStr, matchStr;
+        if (V2GoldenRackOverrides(S, rackTiles, rackOverride,
+                                  parcelStr, matchStr)) {
+            LabWrite(logId,
+                     "%s: golden rack parcel=%s "
+                     "tileOverrides=<none: rack carries no "
+                     "Tile objects (List<string>)>",
+                     logId, parcelStr.c_str());
+            if (!matchStr.empty())
+                LabWrite(logId, "%s: golden rack matched%s",
+                         logId, matchStr.c_str());
+        } else {
+            rackOverride.assign(rackTiles.size(), -1);
+        }
+    }
     solver::Solver engine;
     std::vector<solver::Move> moves = engine.SolveWithDawg(
-        boardIn, rackTiles, 50, solver::DawgForDict(dict));
+        boardIn, rackTiles, rackOverride, 50,
+        solver::DawgForDict(dict));
     LabWrite(logId, "%s: solve locale=%d dict=%s moves=%d",
              logId, locale, solver::DictBundleName(dict),
              (int)moves.size());
@@ -9180,6 +9480,7 @@ static bool AutoRunCycle(const char* logId, const DragSnap& S,
     LabWrite(logId, "%s: plan word=%s score=%d tiles=%d [%s]",
              logId, chosen->word.c_str(), chosen->score,
              (int)steps.size(), detail.c_str());
+    V2LogOverridePremium(*chosen, boardIn, S.W, logId);
     C.word = chosen->word;
     C.predicted = chosen->score;
     C.tiles = (int)steps.size();
@@ -10164,6 +10465,39 @@ static void V2SolveTick(const DragSnap& S, bool adventure) {
         }
     }
     g_v2PrevActions = S.actions;
+    // ScoreScalar refusal (5.0.0-lab.4, D4 defence):
+    // DailyPointsDataParcel.ScoreScalar scales the meta
+    // tally in ways this build does not model; a read
+    // value != 1 refuses the session (an unreadable or
+    // absent scalar never refuses).
+    if (adventure) {
+        float scalar = 0;
+        if (V2ReadScoreScalar(S, scalar) && scalar != 1.0f) {
+            char nb[192];
+            std::snprintf(nb, sizeof(nb),
+                          "Score scaling is active in this "
+                          "game (ScoreScalar x%.4g) and is "
+                          "not modelled. Refused.",
+                          (double)scalar);
+            bool fresh = false;
+            {
+                std::lock_guard<std::mutex> lk(g_v2RefuseMu);
+                if (g_v2RefuseSessionId != S.gameId ||
+                    g_v2RefuseNote != nb) {
+                    g_v2RefuseSessionId = S.gameId;
+                    g_v2RefuseNote = nb;
+                    fresh = true;
+                }
+            }
+            if (fresh)
+                LabWrite("v2",
+                         "v2: REFUSING session: ScoreScalar="
+                         "%.4g != 1 (Adventure)",
+                         (double)scalar);
+            g_v2AutoplayEnabled.store(false);
+            return;
+        }
+    }
     if (S.sig == g_v2SolveSig) return;
 
     // Drift check: the loaded dictionary must be the shipped
@@ -10202,25 +10536,59 @@ static void V2SolveTick(const DragSnap& S, bool adventure) {
 
     std::vector<int> letters;
     std::vector<char> blanks;
-    if (!AutoReadTiles(S.parcel, S.W, S.H, letters, blanks)) return;
+    std::vector<int> boardOverrides;
+    if (!AutoReadTiles(S.parcel, S.W, S.H, letters, blanks,
+                       boardOverrides))
+        return;
     solver::BoardIn boardIn;
     for (int i = 0; i < 225; ++i) {
-        boardIn.letter[i] = letters[i];
-        boardIn.blank[i] = blanks[i];
+        boardIn.letter[i] =
+            i < (int)letters.size() ? letters[i] : -1;
+        boardIn.blank[i] =
+            i < (int)blanks.size() ? blanks[i] : 0;
+        boardIn.scoreOverride[i] =
+            i < (int)boardOverrides.size() ? boardOverrides[i]
+                                           : -1;
     }
     int floatMerged = 0, changeMerged = 0;
     std::string fail;
     if (!AutoBuildBoard(S, boardIn, floatMerged, changeMerged, fail))
         return;
+    int blockedN = AutoMarkBlockedSquares(S.svc, S.W * S.H,
+                                          boardIn);
+    if (blockedN > 0)
+        LabWrite("v2", "v2: blocked squares=%d", blockedN);
     int dict = locale == 2 ? 0 : locale == 10 ? 1 : locale == 1 ? 2 : -1;
     if (dict < 0) return;
     std::vector<int> rackTiles;
     int badTile = -1;
     if (!lab::RackTilesForSolver(S.rack, rackTiles, &badTile)) return;
+    // Adventure golden rack overrides (5.0.0-lab.4): the
+    // parcel route — the dump holds no rack Tile objects
+    // (see V2GoldenRackOverrides). Logged per solve in
+    // Adventure so the first device log settles the route.
+    std::vector<int> rackOverride(rackTiles.size(), -1);
+    if (adventure) {
+        std::string parcelStr, matchStr;
+        if (V2GoldenRackOverrides(S, rackTiles, rackOverride,
+                                  parcelStr, matchStr)) {
+            LabWrite("v2",
+                     "v2: golden rack parcel=%s "
+                     "tileOverrides=<none: rack carries no "
+                     "Tile objects (List<string>)>",
+                     parcelStr.c_str());
+            if (!matchStr.empty())
+                LabWrite("v2", "v2: golden rack matched%s",
+                         matchStr.c_str());
+        }
+    }
     solver::Solver engine;
     std::vector<solver::Move> moves = engine.SolveWithDawg(
-        boardIn, rackTiles, 10, solver::DawgForDict(dict));
+        boardIn, rackTiles, rackOverride, 10,
+        solver::DawgForDict(dict));
     g_v2PrevMoves = moves;
+    if (!moves.empty())
+        V2LogOverridePremium(moves[0], boardIn, S.W, "v2");
 
     // Highlight plan for the top move: project its placed
     // squares through the proven camera/position path.

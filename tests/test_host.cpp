@@ -1589,6 +1589,167 @@ static void TestRackTiles() {
     }
 }
 
+// ---- Golden overrides + blocked squares in the solver
+// (5.0.0-lab.4) ----
+// A hand-built DAWG over {YARE, EAR, EAS, AT, CAT} in the
+// game's packed node format (letter bits 0-4, last-sibling
+// bit 5, end-of-word bit 7, child bits 8-31; 0xFFFFFF
+// child = no list). Sibling lists are contiguous:
+//   root:        Y(0) E(1) A(2) C(3,last)
+//   Y -> A(4,last) -> R(5,last) -> E(6,end,last)
+//   E -> A(7,last) -> R(8,end) S(9,end,last)
+//   A -> T(10,end,last)
+//   C -> A(11,last) -> T(12,end,last)
+static void TestGoldenSolver() {
+    static const uint32_t kGoldNodes[] = {
+        24u | (4u << 8),                            // 0: Y
+        4u | (7u << 8),                             // 1: E
+        0u | (10u << 8),                            // 2: A
+        2u | (1u << 5) | (11u << 8),                // 3: C
+        0u | (1u << 5) | (5u << 8),                 // 4: A
+        17u | (1u << 5) | (6u << 8),                // 5: R
+        4u | (1u << 5) | (1u << 7) | (0xFFFFFFu << 8),   // 6: E end
+        0u | (1u << 5) | (8u << 8),                 // 7: A
+        17u | (1u << 7) | (0xFFFFFFu << 8),         // 8: R end
+        18u | (1u << 5) | (1u << 7) | (0xFFFFFFu << 8),  // 9: S end
+        19u | (1u << 5) | (1u << 7) | (0xFFFFFFu << 8),  // 10: T end
+        0u | (1u << 5) | (12u << 8),                // 11: A
+        19u | (1u << 5) | (1u << 7) | (0xFFFFFFu << 8),  // 12: T end
+    };
+    solver::Dawg gold{kGoldNodes, 13};
+    CHECK(gold.HasWord("yare") && gold.HasWord("ear") &&
+              gold.HasWord("eas") && gold.HasWord("at") &&
+              gold.HasWord("cat") && !gold.HasWord("earl") &&
+              !gold.HasWord("ca"),
+          "golden: fixture DAWG membership");
+
+    // (i) An existing board tile with override 20, crossed
+    // by a new word in the main run, contributes 20 (not
+    // its face value 1): EAR through the gilded E = 22.
+    {
+        solver::BoardIn b;
+        b.letter[7 * 15 + 7] = 4;  // E
+        b.scoreOverride[7 * 15 + 7] = 20;
+        solver::Solver engine;
+        auto moves = engine.SolveWithDawg(b, {0, 17}, 50, gold);
+        bool any = false, all22 = true;
+        for (auto& m : moves) {
+            if (m.word != "EAR") continue;
+            any = true;
+            if (m.score != 22) all22 = false;
+        }
+        CHECK(any && all22,
+              "golden: existing-tile override scores 20 in "
+              "the main word (EAR=22)");
+        // Control: no override -> EAR = 1+1+1 = 3.
+        solver::BoardIn b2;
+        b2.letter[7 * 15 + 7] = 4;
+        solver::Solver engine2;
+        auto moves2 = engine2.SolveWithDawg(b2, {0, 17}, 50,
+                                            gold);
+        bool any3 = false;
+        for (auto& m : moves2)
+            if (m.word == "EAR" && m.score == 3) any3 = true;
+        CHECK(any3, "golden: control without override (EAR=3)");
+    }
+    // (i-b) The same override inside a CROSS word: E
+    // (override 20) above and S below the placed A; the
+    // horizontal AT play scores main 2 + cross EAS
+    // (20+1+1) = 24.
+    {
+        solver::BoardIn b;
+        b.letter[6 * 15 + 6] = 4;   // E
+        b.scoreOverride[6 * 15 + 6] = 20;
+        b.letter[8 * 15 + 6] = 18;  // S
+        solver::Solver engine;
+        auto moves = engine.SolveWithDawg(b, {0, 19}, 50, gold);
+        CHECK(!moves.empty() && moves[0].word == "AT" &&
+                  moves[0].score == 24,
+              "golden: existing-tile override scores 20 in "
+              "a cross word (AT=2+22)");
+    }
+    // (ii) The device fixture: a rack tile with override
+    // 20 played as the E of YARE across a DW scores
+    // exactly (4+1+1+20) x 2 = 52 ('yare', Adventure
+    // level 15 capture).
+    {
+        solver::BoardIn b;
+        b.start[7 * 15 + 7] = true;
+        b.wm[7 * 15 + 5] = 2;  // DW under one placed tile
+        solver::Solver engine;
+        auto moves = engine.SolveWithDawg(
+            b, {24, 0, 17, 4}, {-1, -1, -1, 20}, 50, gold);
+        CHECK(!moves.empty() && moves[0].word == "YARE" &&
+                  moves[0].score == 52,
+              "golden: rack override across DW scores 52 "
+              "(device fixture)");
+        CHECK(moves[0].usesOv == "0001",
+              "golden: usesOv marks the override tile");
+    }
+    // (iv) The same play on a plain square with no
+    // multipliers scores the override value flat:
+    // 4+1+1+20 = 26; without the override it is 7.
+    {
+        solver::BoardIn b;
+        b.start[7 * 15 + 7] = true;
+        solver::Solver engine;
+        auto moves = engine.SolveWithDawg(
+            b, {24, 0, 17, 4}, {-1, -1, -1, 20}, 50, gold);
+        CHECK(!moves.empty() && moves[0].word == "YARE" &&
+                  moves[0].score == 26,
+              "golden: rack override on a plain square = 26");
+        solver::Solver engine2;
+        auto moves2 = engine2.SolveWithDawg(b, {24, 0, 17, 4},
+                                            50, gold);
+        CHECK(!moves2.empty() && moves2[0].word == "YARE" &&
+                  moves2[0].score == 7 &&
+                  moves2[0].usesOv == "0000",
+              "golden: control without rack override = 7");
+    }
+    // (iii-a) A word may not pass through a blocked
+    // square: horizontal EAR would place A on the blocked
+    // (7,8); only the vertical EAR survives.
+    {
+        solver::BoardIn b;
+        b.letter[7 * 15 + 7] = 4;  // E
+        b.blocked[7 * 15 + 8] = true;
+        solver::Solver engine;
+        auto moves = engine.SolveWithDawg(b, {0, 17}, 50, gold);
+        bool vert = false, horiz = false;
+        for (auto& m : moves) {
+            if (m.word != "EAR") continue;
+            if (m.down) vert = true; else horiz = true;
+        }
+        CHECK(vert && !horiz,
+              "golden: blocked square stops pass-through "
+              "(vertical EAR only)");
+    }
+    // (iii-b) A start square ringed by blocked squares
+    // takes no first move at all; unblocked, CAT is found.
+    {
+        solver::BoardIn b;
+        b.start[7 * 15 + 7] = true;
+        b.blocked[7 * 15 + 6] = true;
+        b.blocked[7 * 15 + 8] = true;
+        b.blocked[6 * 15 + 7] = true;
+        b.blocked[8 * 15 + 7] = true;
+        solver::Solver engine;
+        auto moves = engine.SolveWithDawg(b, {2, 0, 19}, 50,
+                                          gold);
+        CHECK(moves.empty(),
+              "golden: blocked ring around start -> no moves");
+        solver::BoardIn b2;
+        b2.start[7 * 15 + 7] = true;
+        solver::Solver engine2;
+        auto moves2 = engine2.SolveWithDawg(b2, {2, 0, 19}, 50,
+                                            gold);
+        bool cat = false;
+        for (auto& m : moves2)
+            if (m.word == "CAT") cat = true;
+        CHECK(cat, "golden: control — CAT found unblocked");
+    }
+}
+
 // ---- Blank picker (4.7.50 probe -> 4.7.51 full path) ----
 // The pure decisions: the candidate-name matcher for the
 // scene walk, the routing decision over the solver's
@@ -2036,6 +2197,7 @@ int main() {
     TestSpeedtest();
     TestLiveDict();
     TestRackTiles();
+    TestGoldenSolver();
     TestBlankProbe();
     TestPickerIdentify();
     TestModel();
