@@ -10818,6 +10818,8 @@ static void V2ApplyTheme() {
 }
 
 static char g_keyBuf[256] = "";
+static bool g_pastePending = false;
+static std::string g_pasteNote;
 
 static void V2RenderFrame(int w, int h) {
     if (w <= 0 || h <= 0) return;
@@ -10919,6 +10921,29 @@ static void V2RenderFrame(int w, int h) {
             ImGui::Separator();
 
             if (tier < 0) {
+                // The clipboard read is async (queued on the license
+                // worker), so a paste lands frames after the click:
+                // poll every frame while a request is pending, the
+                // same flow as the product's activation panel.
+                if (g_pastePending) {
+                    std::string clip;
+                    if (g_license.PollClipboardText(clip)) {
+                        g_pastePending = false;
+                        std::string trimmed = keyauth::Trim(clip);
+                        if (trimmed.empty()) {
+                            g_pasteNote = "Clipboard is empty";
+                            LABLOGI("menu: paste found an empty "
+                                    "clipboard");
+                        } else {
+                            std::snprintf(g_keyBuf, sizeof(g_keyBuf),
+                                          "%s", trimmed.c_str());
+                            g_pasteNote.clear();
+                            LABLOGI("menu: paste filled the key "
+                                    "field (length %zu)",
+                                    trimmed.size());
+                        }
+                    }
+                }
                 ImGui::TextWrapped("%s",
                                    g_license.PanelStatusText()
                                        .c_str());
@@ -10926,19 +10951,19 @@ static void V2RenderFrame(int w, int h) {
                                  sizeof(g_keyBuf));
                 if (ImGui::Button("Paste key")) {
                     g_license.RequestClipboardText();
-                    std::string clip;
-                    if (g_license.PollClipboardText(clip) &&
-                        !clip.empty()) {
-                        std::snprintf(g_keyBuf, sizeof(g_keyBuf),
-                                      "%s", clip.c_str());
-                    }
+                    g_pastePending = true;
+                    g_pasteNote.clear();
+                    LABLOGI("menu: Paste pressed (clipboard "
+                            "requested)");
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Activate") && g_keyBuf[0]) {
                     g_license.ActivateAsync(g_keyBuf);
                 }
-                ImGui::TextWrapped("%s",
-                                   g_license.LastMessage().c_str());
+                ImGui::TextWrapped(
+                    "%s", !g_pasteNote.empty()
+                              ? g_pasteNote.c_str()
+                              : g_license.LastMessage().c_str());
             } else {
                 V2View v;
                 {

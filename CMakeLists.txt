@@ -101,6 +101,6 @@ target_link_libraries(sgsuggest_payload PRIVATE
 target_compile_options(sgsuggest_payload PRIVATE
     -Wall -Wno-unused-parameter -fvisibility=hidden)
 
-set(SG_LAB_VERSION_STR "5.0.0-lab.2" CACHE STRING "payload version string")
+set(SG_LAB_VERSION_STR "5.0.0-lab.3" CACHE STRING "payload version string")
 target_compile_definitions(sgsuggest_payload PRIVATE
     SG_LAB_VERSION_STR="${SG_LAB_VERSION_STR}")
